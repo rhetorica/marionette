@@ -4,6 +4,34 @@ A lightweight scripted agent for Second Life
 
 by Claude Opus 5.6, with some guidance by Rhetorica
 
+## Status
+
+Early prototype. It logs in, stays connected, comes back after a lost connection, and relays local chat and instant messages through the terminal. The rest of the goals below are still to be built.
+
+```sh
+cargo build --release
+mkdir bot
+target/release/marionette bot
+```
+
+The first login must be at a terminal: it asks for the username, the password and, if the account uses one, a two-factor code. It then saves what later starts need in `bot/credentials.toml`. That file can log in as the bot, so only its owner can read it. Type `/help` once logged in.
+
+Settings go in `bot/config.toml`, all optional; these are the defaults:
+
+```toml
+username = ""            # asked for at the first login
+start = "last"           # or "home", or "Region/x/y/z"
+draw_distance = 32.0     # metres
+bandwidth_kbps = 500.0   # 100 to 10000
+neighbours = false       # also connect to neighbouring regions
+reconnect = true
+stats_interval = 0       # seconds between CPU and memory reports, 0 for none
+```
+
+The account must be marked as a scripted agent in its Second Life account settings.
+
+The network code in `vendor/aurora` comes from [Aurora Viewer](https://github.com/Aurora-Viewer/Aurora-Viewer), with small changes listed in its README.
+
 ## Motivation
 
 Second Life has a long and rich tradition of supporting "scripted agent" (bot) accounts for use as NPCs, API workarounds, census-takers, and even harnesses for language models. Currently there is an immediate need for a new general-purpose scripted agent client. Our goals:

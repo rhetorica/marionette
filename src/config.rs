@@ -1,0 +1,89 @@
+//! The instance directory: `config.toml`, written by the operator, and
+//! `credentials.toml`, written by Marionette after a successful login.
+
+use serde::{Deserialize, Serialize};
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+
+#[derive(Debug, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    /// "First Last" or a single username. Asked for when empty.
+    pub username: String,
+    /// "last", "home" or "Region/x/y/z".
+    pub start: String,
+    pub login_uri: String,
+    /// How far away the simulator should tell us about objects, in metres.
+    pub draw_distance: f32,
+    /// The most the simulator may send, in kb/s (100 to 10000).
+    pub bandwidth_kbps: f32,
+    /// Also connect to the neighbouring regions.
+    pub neighbours: bool,
+    /// Come back by itself when the connection is lost.
+    pub reconnect: bool,
+    /// Print CPU and memory use this often, in seconds; 0 for never.
+    pub stats_interval: u64,
+    /// Permit a plain-http `login_uri` (local test grids only).
+    pub allow_unencrypted_login: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Config {
+            username: String::new(),
+            start: "last".into(),
+            login_uri: aurora_net::login::SL_MAIN_GRID.into(),
+            draw_distance: 32.0,
+            bandwidth_kbps: 500.0,
+            neighbours: false,
+            reconnect: true,
+            stats_interval: 0,
+            allow_unencrypted_login: false,
+        }
+    }
+}
+
+/// What a later unattended login needs. The hash works as the password does,
+/// so the file is readable by its owner only.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Credentials {
+    pub username: String,
+    pub password_hash: String,
+    pub mfa_hash: String,
+}
+
+fn load<T: Default + for<'a> Deserialize<'a>>(path: &Path) -> Result<T, String> {
+    match std::fs::read_to_string(path) {
+        // The parser's full message quotes the line, which may be a secret.
+        Ok(text) => toml::from_str(&text).map_err(|e: toml::de::Error| format!("{}: {}", path.display(), e.message())),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(T::default()),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+pub fn load_config(dir: &Path) -> Result<Config, String> {
+    load(&dir.join("config.toml"))
+}
+
+pub fn load_credentials(dir: &Path) -> Result<Credentials, String> {
+    load(&dir.join("credentials.toml"))
+}
+
+pub fn save_credentials(dir: &Path, credentials: &Credentials) -> std::io::Result<()> {
+    let text = toml::to_string(credentials).map_err(std::io::Error::other)?;
+    let temporary = dir.join("credentials.toml.new");
+    match std::fs::remove_file(&temporary) {
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&temporary)?;
+    file.write_all(text.as_bytes())?;
+    file.sync_all()?;
+    std::fs::rename(&temporary, dir.join("credentials.toml"))
+}
