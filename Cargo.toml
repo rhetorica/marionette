@@ -31,7 +31,7 @@ aurora-proxy = { path = "vendor/aurora/aurora-proxy" }
 chrono = "0.4.45"
 crossbeam-channel = "0.5.17"
 env_logger = { version = "0.11.13", default-features = false }
-glam = "0.34.1"
+glam = { version = "0.34.1", features = ["serde"] }
 log = "0.4.34"
 md5 = "0.8.1"
 rpassword = "7.5.5"

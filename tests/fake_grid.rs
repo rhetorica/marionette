@@ -246,7 +246,67 @@ fn logs_in_relays_chat_and_logs_out() {
         (reply.message_block.to_agent_id, field_str(&reply.message_block.message).as_str()),
         (Uuid::from_u128(77), "what?")
     );
+
+    let log = |name: &str| std::fs::read_to_string(grid.dir.join("logs").join(name)).unwrap();
+    assert!(log("local.log").contains("Somebody Resident: hello"));
+    let im = log("im-Friend.log");
+    assert!(im.contains("Friend Resident: psst") && im.contains("Test Bot: what?"), "{im}");
     grid.quit();
+}
+
+/// The region a teleport asks the map for.
+fn wanted_region(grid: &mut Grid) -> String {
+    let request: MapNameRequest = grid.expect(WAIT).expect("a teleport");
+    field_str(&request.name_data.name)
+}
+
+#[test]
+fn goes_back_after_landing_elsewhere() {
+    let mut grid = Grid::start("elsewhere", "start = \"Hometown/1/2/3\"");
+    grid.arrive();
+    grid.printed("now in Testville");
+    assert_eq!(wanted_region(&mut grid), "Hometown");
+    let state = std::fs::read_to_string(grid.dir.join("state.toml")).unwrap();
+    assert!(state.contains("Hometown"), "{state}");
+    grid.quit();
+}
+
+#[test]
+fn leaves_before_a_region_restart() {
+    let mut grid = Grid::start("restart", "evacuate_to = \"Safe Hub/4/5/6\"");
+    grid.arrive();
+    grid.printed("now in Testville");
+    let mut alert = AlertMessage::default();
+    alert.alert_data.message = str_field("Restarting");
+    alert.alert_info.push(alert_message::AlertInfo {
+        message: str_field("RegionRestartMinutes"),
+        extra_params: str_field("<llsd><map><key>MINUTES</key><integer>5</integer><key>NAME</key><string>Testville</string></map></llsd>"),
+    });
+    grid.send(&alert, true);
+    grid.printed("restarts in 300 s");
+    assert_eq!(wanted_region(&mut grid), "Safe Hub");
+
+    // Too slow: the restart throws it out. That is not a reason to stay out.
+    let mut kick = KickUser::default();
+    kick.user_info.agent_id = AGENT;
+    kick.user_info.session_id = SESSION;
+    kick.user_info.reason = str_field("The region is restarting");
+    grid.send(&kick, true);
+    grid.printed("trying again in 15 s");
+    assert!(std::fs::read_to_string(grid.dir.join("state.toml")).unwrap().contains("Testville"));
+}
+
+#[test]
+fn runs_once_per_directory() {
+    let grid = Grid::start("twice", "");
+    grid.printed("logged in");
+    let second = Command::new(env!("CARGO_BIN_EXE_marionette"))
+        .arg(&grid.dir)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(second.status.code(), Some(3));
+    assert!(String::from_utf8_lossy(&second.stderr).contains("already running"));
 }
 
 #[test]
@@ -259,7 +319,7 @@ fn does_not_fight_a_kick() {
     kick.user_info.session_id = SESSION;
     kick.user_info.reason = str_field("Logged in elsewhere");
     grid.send(&kick, true);
-    assert!(!grid.program.wait().unwrap().success());
+    assert_eq!(grid.program.wait().unwrap().code(), Some(3), "the service stays down");
     assert_eq!(grid.logins.try_iter().count(), 1);
 }
 

@@ -1,6 +1,7 @@
 //! The instance directory: `config.toml`, written by the operator, and
 //! `credentials.toml`, written by Marionette after a successful login.
 
+use crate::travel::Place;
 use serde::{Deserialize, Serialize};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -22,6 +23,17 @@ pub struct Config {
     pub neighbours: bool,
     /// Come back by itself when the connection is lost.
     pub reconnect: bool,
+    /// After a kick, log in again this many minutes later; 0 to stay out.
+    /// A kick is also what a login from elsewhere looks like.
+    pub kick_retry: u64,
+    /// After a login that ended in another region, go back to the last one.
+    pub return_after_login: bool,
+    /// Seconds between attempts to get back to a region.
+    pub return_retry: u64,
+    /// "Region/x/y/z" to wait in while our region restarts; empty to stay.
+    pub evacuate_to: String,
+    /// Keep chat in `logs`, one file per source.
+    pub chat_logs: bool,
     /// Print CPU and memory use this often, in seconds; 0 for never.
     pub stats_interval: u64,
     /// Permit a plain-http `login_uri` (local test grids only).
@@ -38,6 +50,11 @@ impl Default for Config {
             bandwidth_kbps: 500.0,
             neighbours: false,
             reconnect: true,
+            kick_retry: 0,
+            return_after_login: true,
+            return_retry: 60,
+            evacuate_to: String::new(),
+            chat_logs: true,
             stats_interval: 0,
             allow_unencrypted_login: false,
         }
@@ -63,6 +80,21 @@ fn load<T: Default + for<'a> Deserialize<'a>>(path: &Path) -> Result<T, String> 
     }
 }
 
+/// Where to go back to, kept while the bot is somewhere else, so that a
+/// restart of the program does not strand it there.
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct State {
+    return_to: Option<Place>,
+}
+
+pub fn load_return(dir: &Path) -> Result<Option<Place>, String> {
+    load::<State>(&dir.join("state.toml")).map(|state| state.return_to)
+}
+
+pub fn save_return(dir: &Path, place: Option<&Place>) -> std::io::Result<()> {
+    write_private(dir, "state.toml", &State { return_to: place.cloned() })
+}
+
 pub fn load_config(dir: &Path) -> Result<Config, String> {
     load(&dir.join("config.toml"))
 }
@@ -72,8 +104,13 @@ pub fn load_credentials(dir: &Path) -> Result<Credentials, String> {
 }
 
 pub fn save_credentials(dir: &Path, credentials: &Credentials) -> std::io::Result<()> {
-    let text = toml::to_string(credentials).map_err(std::io::Error::other)?;
-    let temporary = dir.join("credentials.toml.new");
+    write_private(dir, "credentials.toml", credentials)
+}
+
+/// Replaces a file in one step, readable by its owner only.
+fn write_private(dir: &Path, name: &str, value: &impl Serialize) -> std::io::Result<()> {
+    let text = toml::to_string(value).map_err(std::io::Error::other)?;
+    let temporary = dir.join(format!("{name}.new"));
     match std::fs::remove_file(&temporary) {
         Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
         _ => {}
@@ -85,5 +122,5 @@ pub fn save_credentials(dir: &Path, credentials: &Credentials) -> std::io::Resul
         .open(&temporary)?;
     file.write_all(text.as_bytes())?;
     file.sync_all()?;
-    std::fs::rename(&temporary, dir.join("credentials.toml"))
+    std::fs::rename(&temporary, dir.join(name))
 }

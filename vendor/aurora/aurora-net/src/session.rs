@@ -867,7 +867,9 @@ pub(crate) async fn run_session(sh: &Shared, req: LoginRequest, attempt: u64, cm
     s.complete_agent_movement(addr);
 
     let mut buf = vec![0u8; 16384];
-    let mut tick = tokio::time::interval(Duration::from_millis(25));
+    // Modified for Marionette (2026-12-22): 100 ms, was 25. Without somebody
+    // at the controls, this timer is most of what an idle session costs.
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     while !s.finished {
         // What woke the loop is handled before anything else is read: the

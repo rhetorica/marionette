@@ -1,0 +1,42 @@
+[Unit]
+Description=Marionette, Second Life scripted agent (%i)
+Documentation=https://github.com/rhetorica/marionette
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=marionette
+Group=marionette
+ExecStart=/opt/marionette/shared/marionette /opt/marionette/%i
+StandardInput=null
+Restart=on-failure
+RestartSec=30
+# 3: the login needs a person, or the grid threw the bot out. Trying again
+# would not help, and could fight somebody who logged in as the bot.
+RestartPreventExitStatus=3
+# Leaves time for a proper logout.
+TimeoutStopSec=15
+
+# This may share a machine with more important things.
+Nice=5
+MemoryMax=256M
+TasksMax=64
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/marionette/%i
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+CapabilityBoundingSet=
+# Not PrivateDevices: the login must name the disk the policy asks for, the
+# same one as when started from a terminal (/dev/disk/by-uuid).
+
+[Install]
+WantedBy=multi-user.target

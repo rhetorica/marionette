@@ -6,7 +6,7 @@ by Claude Opus 5.6, with some guidance by Rhetorica
 
 ## Status
 
-Early prototype. It logs in, stays connected, comes back after a lost connection, and relays local chat and instant messages through the terminal. The rest of the goals below are still to be built.
+Early prototype. It logs in, stays connected, gets back to its region after a lost connection or a region restart, relays chat and instant messages through the terminal, logs them, and runs as a systemd service. The rest of the goals below are still to be built.
 
 ```sh
 cargo build --release
@@ -24,9 +24,28 @@ start = "last"           # or "home", or "Region/x/y/z"
 draw_distance = 32.0     # metres
 bandwidth_kbps = 500.0   # 100 to 10000
 neighbours = false       # also connect to neighbouring regions
-reconnect = true
+reconnect = true         # after a lost connection
+kick_retry = 0           # minutes to stay out after a kick, 0 to stay out for good
+return_after_login = true # go back to its region if a login ends elsewhere
+return_retry = 60        # seconds between attempts to get back
+evacuate_to = ""         # "Region/x/y/z" to wait in while its region restarts
+chat_logs = true         # keep chat in bot/logs, one file per source
 stats_interval = 0       # seconds between CPU and memory reports, 0 for none
 ```
+
+A kick is also what a login from elsewhere looks like, so by default the bot stays out after one rather than fight over the account. A kick that follows a region restart notice does not count.
+
+### As a service
+
+As root, on a machine with systemd:
+
+```sh
+deploy/install.sh                             # or: deploy/install.sh path/to/marionette
+/opt/marionette/shared/new-bot examplebot     # creates the bot and does its first login
+systemctl enable --now marionette@examplebot
+```
+
+Each bot has a directory, `/opt/marionette/<username>`, and a service, `marionette@<username>`. All of them run as the system user `marionette`. Its chat logs are in `logs` there, rotated by logrotate; `journalctl -u marionette@<username>` shows the rest. A bot that needs a person, for a new password or after a kick, stops with exit status 3 and is not started again.
 
 The account must be marked as a scripted agent in its Second Life account settings.
 
