@@ -1,32 +1,43 @@
 //! Marionette, a lightweight scripted agent for Second Life.
 //!
 //! It logs in, stays connected, gets back to where it belongs, relays chat
-//! between the grid and the terminal, and logs it.
+//! between the grid and the terminal, logs it, and does what scripts and
+//! programs ask of it through its API.
 
+mod api;
 mod chatlog;
 mod command;
 mod config;
+mod motion;
 mod system;
 mod travel;
+mod world;
 
+use api::access::Access;
+use api::notify::Notifier;
+use api::{Api, Ended, Order, lock};
 use aurora_net::login::{LastExec, Platform, login_hash, unencrypted_server};
 use aurora_net::{
     AgentControls, AssetConnections, ChatMessage, ChatType, InstantMessage, LoginRequest, NetClient, NetCommand, NetEvent, SessionMethod,
-    StartLocation,
+    StartLocation, control,
 };
 use chatlog::ChatLog;
 use command::Command;
 use config::{Config, Credentials};
 use crossbeam_channel::{Receiver, at, never, select, tick, unbounded};
 use glam::Vec3;
+use motion::{Motion, Step};
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::sync::oneshot;
 use travel::{Place, Travel};
 use uuid::Uuid;
+use world::World;
 
 const FIRST_RETRY: Duration = Duration::from_secs(15);
 const LAST_RETRY: Duration = Duration::from_secs(600);
@@ -34,6 +45,10 @@ const LAST_RETRY: Duration = Duration::from_secs(600);
 const SETTLED: Duration = Duration::from_secs(300);
 /// The session itself gives up on the grid's logout reply after 6 s.
 const LOGOUT_LIMIT: Duration = Duration::from_secs(8);
+
+/// Moved this far, by whatever means, we tell the simulator where we look
+/// from: it shows us what is around there.
+const CAMERA_LAG: f32 = 5.0;
 
 /// Instant message dialogs (`EInstantMessage`).
 const IM_NORMAL: u8 = 0;
@@ -144,6 +159,13 @@ struct Bot {
     own_name: String,
     /// Usage at the last report.
     measured: (Instant, Duration),
+    world: Arc<Mutex<World>>,
+    api: Arc<Api>,
+    orders: Receiver<Order>,
+    /// On the way somewhere: whom to tell at the end, and the next step.
+    motion: Option<(Motion, oneshot::Sender<Ended>, Instant)>,
+    /// What the simulator was last told of us.
+    controls: AgentControls,
     /// Held while we run: two of us would keep throwing each other out.
     _lock: File,
 }
@@ -196,9 +218,30 @@ impl Bot {
         );
         let log = ChatLog::new(config.chat_logs.then(|| dir.join("logs"))).map_err(|e| format!("logs: {e}"))?;
 
+        let access = Access::new(config.token.clone(), &api::COMMANDS).map_err(|e| needs_a_person(format!("config.toml: {e}")))?;
+        let notifier = Notifier::new(dir.clone()).map_err(needs_a_person)?;
+
         aurora_proxy::install(aurora_proxy::Rule::direct());
         let net = NetClient::new(AssetConnections::Limited).map_err(|e| e.to_string())?;
         net.set_bandwidth(config.bandwidth_kbps);
+        let world = Arc::new(Mutex::new(World::default()));
+        let (order, orders) = unbounded();
+        let api = Api::new(
+            order,
+            world.clone(),
+            access,
+            net.caps_http(),
+            net.runtime().clone(),
+            config.callback_hosts.clone(),
+            notifier,
+        );
+        if let Some(http) = &config.http {
+            let address = (http.address, http.port);
+            let listener = std::net::TcpListener::bind(address)
+                .and_then(|listener| listener.set_nonblocking(true).map(|()| listener))
+                .map_err(|e| format!("HTTP on {}, port {}: {e}", http.address, http.port))?;
+            net.runtime().spawn(api::http::serve(listener, http.clone(), api.clone()));
+        }
         Ok(Bot {
             dir,
             config,
@@ -222,6 +265,11 @@ impl Bot {
             log,
             own_name: String::new(),
             measured: (Instant::now(), Duration::ZERO),
+            world,
+            api,
+            orders,
+            motion: None,
+            controls: AgentControls::default(),
             _lock: lock,
         })
     }
@@ -239,6 +287,7 @@ impl Bot {
             }
         });
         let events = self.net.events.clone();
+        let orders = self.orders.clone();
         let reports = match self.config.stats_interval {
             0 => never(),
             s => tick(Duration::from_secs(s)),
@@ -250,10 +299,22 @@ impl Bot {
 
         self.log_in()?;
         loop {
-            let alarm = [deadline, self.travel.due()].into_iter().flatten().min().map_or_else(never, at);
+            let step = self.motion.as_ref().map(|(_, _, next)| *next);
+            let alarm = [deadline, self.travel.due(), step]
+                .into_iter()
+                .flatten()
+                .min()
+                .map_or_else(never, at);
             let next = select! {
                 recv(events) -> event => match event {
-                    Ok((_, event)) => self.on_event(event)?,
+                    Ok((_, event)) => {
+                        lock(&self.world).update(&event);
+                        self.api.on_event(&event);
+                        if !is_request(&event) {
+                            self.api.publish_event(&event);
+                        }
+                        self.on_event(event)?
+                    }
                     Err(_) => return Err("the network thread ended".to_owned().into()),
                 },
                 recv(lines) -> line => match line {
@@ -261,11 +322,17 @@ impl Bot {
                     // End of input, as under a service manager: carry on.
                     Err(_) => { lines = never(); Next::Continue }
                 },
+                recv(orders) -> order => {
+                    if let Ok(order) = order {
+                        self.obey(order);
+                    }
+                    Next::Continue
+                }
                 recv(stop) -> _ => self.quit(),
                 recv(reports) -> _ => { self.report_usage(); Next::Continue }
                 recv(alarm) -> _ => match deadline {
                     Some(t) if t <= Instant::now() => if self.quitting { Next::Stop } else { Next::LoginAgain },
-                    _ => { self.go_back(); Next::Continue }
+                    _ => { self.go_back(); self.keep_moving(); Next::Continue }
                 },
             };
             match next {
@@ -436,11 +503,24 @@ impl Bot {
                 self.regions.remove(&handle);
             }
             NetEvent::AgentMovementComplete { handle, position, look_at } => {
+                self.stop_moving("the bot teleported");
                 self.stand(position, look_at);
                 self.arriving = Some((handle, position));
                 self.arrive();
             }
-            NetEvent::TeleportLocal { .. } => show("-- teleported within the region"),
+            NetEvent::TeleportLocal { .. } => {
+                self.stop_moving("the bot teleported");
+                self.control(self.controls.control_flags);
+                show("-- teleported within the region");
+            }
+            // Carried along by a seat or a script, or on our own feet.
+            NetEvent::TerseUpdates { .. } => {
+                let position = lock(&self.world).own_position();
+                if position.distance(self.controls.camera_center) > CAMERA_LAG {
+                    self.controls.camera_center = position;
+                    self.net.set_controls(self.controls);
+                }
+            }
             NetEvent::TeleportRegionResolved { request, result } => {
                 if let Some((wanted, position)) = self.teleport
                     && wanted == request
@@ -513,6 +593,7 @@ impl Bot {
     }
 
     fn on_disconnect(&mut self, reason: &str, lost: bool) -> Result<Next, Failure> {
+        self.stop_moving("the connection was lost");
         self.log.give_up_names();
         self.resume = true;
         let settled = self.online_since.take().is_some_and(|t| t.elapsed() > SETTLED);
@@ -535,6 +616,17 @@ impl Bot {
     }
 
     fn on_im(&mut self, im: &InstantMessage) {
+        // Not shown nor logged: it has a token in it.
+        if let Some(asked) = api_request(im) {
+            let (api, from, to_object) = (self.api.clone(), im.from_agent_id, im.dialog == IM_FROM_OBJECT);
+            self.net
+                .runtime()
+                .spawn(async move { api.request_by_im(asked, from, to_object).await });
+            return;
+        }
+        if api::request_in(&im.message).is_some() {
+            return show(&format!("-- ignored an old request from {}", im.from_name));
+        }
         let Some(line) = im_line(im) else {
             return;
         };
@@ -568,6 +660,8 @@ impl Bot {
         if self.travel.here().is_none_or(|here| !here.is_in(&region)) {
             show(&format!("-- now in {region}"));
         }
+        self.api
+            .publish("teleport", serde_json::json!({ "region": region, "position": position.to_array() }));
         self.travel.arrived(Place { region, position }, Instant::now());
         self.remember_return();
     }
@@ -580,7 +674,10 @@ impl Bot {
     }
 
     fn teleport_to(&mut self, place: Place) {
-        let request = Uuid::new_v4();
+        self.teleport_as(Uuid::new_v4(), place);
+    }
+
+    fn teleport_as(&mut self, request: Uuid, place: Place) {
         self.teleport = Some((request, place.position));
         self.net.send(NetCommand::TeleportToRegion {
             request,
@@ -602,21 +699,129 @@ impl Bot {
         self.remembered = owed.cloned();
     }
 
+    fn obey(&mut self, order: Order) {
+        match order {
+            Order::Show(line) => show(&line),
+            _ if self.online_since.is_none() => {}
+            Order::Net(command) => self.net.send(command),
+            Order::Teleport { request, to } => {
+                self.travel.operator_teleport();
+                self.teleport_as(request, to);
+            }
+            Order::TeleportBy(command) => {
+                self.travel.operator_teleport();
+                self.net.send(command);
+            }
+            Order::Move {
+                goal,
+                speed,
+                near,
+                limit,
+                ended,
+            } => {
+                self.stop_moving("another movement took over");
+                let now = Instant::now();
+                if speed.runs() {
+                    self.net.send(NetCommand::SetAlwaysRun(true));
+                }
+                self.motion = Some((Motion::new(goal, speed, near, limit, now), ended, now));
+            }
+            Order::StopMoving => self.stop_moving("stopped"),
+            Order::Face(place) => {
+                self.stop_moving("the bot was told to turn");
+                let way = place - lock(&self.world).own_position();
+                self.face(way);
+                self.control(0);
+            }
+            Order::Fly(fly) => {
+                lock(&self.world).flying = fly;
+                self.control(self.controls.control_flags);
+            }
+            Order::StandUp => {
+                self.net.send(NetCommand::OneShotControl(control::STAND_UP));
+                self.net.send(NetCommand::ForceAgentUpdate);
+            }
+            Order::SitOnGround => {
+                self.stop_moving("the bot sat down");
+                self.net.send(NetCommand::OneShotControl(control::SIT_ON_GROUND));
+                self.net.send(NetCommand::ForceAgentUpdate);
+            }
+        }
+    }
+
+    fn keep_moving(&mut self) {
+        let now = Instant::now();
+        let Some((motion, _, next)) = self.motion.as_mut().filter(|(_, _, next)| *next <= now) else {
+            return;
+        };
+        *next = now + motion::STEP;
+        let (position, velocity, target, flying, sitting) = {
+            let world = lock(&self.world);
+            let target = match motion.goal {
+                motion::Goal::Place(place) => Some(place),
+                motion::Goal::Target(id) => world.locate(id).map(|(position, _)| position),
+            };
+            let sitting = world.own().is_some_and(|own| own.parent != 0);
+            (world.own_position(), world.own_velocity(), target, world.flying, sitting)
+        };
+        if sitting {
+            return self.stop_moving("the bot sat down");
+        }
+        match motion.step(position, velocity, target, flying, now) {
+            Step::Go(flags, way) => {
+                if let Some(way) = way {
+                    self.face(way);
+                }
+                self.controls.camera_center = position;
+                self.control(flags);
+            }
+            Step::Arrived => self.end_motion(Ok(position)),
+            Step::Failed(why) => self.end_motion(Err(why.to_owned())),
+        }
+    }
+
+    fn stop_moving(&mut self, why: &str) {
+        self.end_motion(Err(why.to_owned()));
+    }
+
+    fn end_motion(&mut self, how: Ended) {
+        let Some((motion, ended, _)) = self.motion.take() else {
+            return;
+        };
+        if motion.speed.runs() {
+            self.net.send(NetCommand::SetAlwaysRun(false));
+        }
+        self.control(0);
+        let _ = ended.send(how);
+    }
+
+    /// Turns level towards a direction. The simulator learns it from the next
+    /// `control`.
+    fn face(&mut self, way: Vec3) {
+        let ahead = Vec3::new(way.x, way.y, 0.0).normalize_or(self.controls.camera_at);
+        let turn = glam::Quat::from_rotation_z(ahead.y.atan2(ahead.x));
+        self.controls.body_rotation = turn;
+        self.controls.head_rotation = turn;
+        self.controls.camera_at = ahead;
+        self.controls.camera_left = Vec3::Z.cross(ahead);
+        self.controls.camera_up = Vec3::Z;
+    }
+
+    /// Holds these keys down, and goes on flying if we are to fly.
+    fn control(&mut self, flags: u32) {
+        let fly = if lock(&self.world).flying { control::FLY } else { 0 };
+        self.controls.control_flags = flags & !control::FLY | fly;
+        self.controls.far = self.config.draw_distance;
+        self.net.set_controls(self.controls);
+    }
+
     /// Where the avatar stands decides which objects the simulator tells us
     /// about: `camera_center` is the middle of the interest area.
-    fn stand(&self, position: Vec3, look_at: Vec3) {
-        let ahead = Vec3::new(look_at.x, look_at.y, 0.0).normalize_or(Vec3::X);
-        let turn = glam::Quat::from_rotation_z(ahead.y.atan2(ahead.x));
-        self.net.set_controls(AgentControls {
-            body_rotation: turn,
-            head_rotation: turn,
-            camera_center: position,
-            camera_at: ahead,
-            camera_left: Vec3::Z.cross(ahead),
-            camera_up: Vec3::Z,
-            far: self.config.draw_distance,
-            ..Default::default()
-        });
+    fn stand(&mut self, position: Vec3, look_at: Vec3) {
+        self.controls.camera_center = position;
+        self.controls.camera_at = Vec3::X;
+        self.face(look_at);
+        self.control(0);
     }
 
     fn on_line(&mut self, line: &str) -> Next {
@@ -699,6 +904,20 @@ impl Bot {
             rss as f64 / 1024.0
         ));
     }
+}
+
+/// A request to the API. Not one from while we were away: whoever sent it has
+/// long stopped waiting.
+fn api_request(im: &InstantMessage) -> Option<serde_json::Map<String, serde_json::Value>> {
+    if im.offline || im.from_group || ![IM_NORMAL, IM_FROM_OBJECT].contains(&im.dialog) {
+        return None;
+    }
+    api::request_in(&im.message)
+}
+
+/// Has a token in it: nobody else's to see.
+fn is_request(event: &NetEvent) -> bool {
+    matches!(event, NetEvent::InstantMessage(im) if api::request_in(&im.message).is_some())
 }
 
 fn place_from(text: &str) -> Result<Place, String> {

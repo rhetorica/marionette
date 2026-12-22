@@ -23,6 +23,17 @@ username = "$name"
 start = "last"
 # Where to wait while the region restarts, as "Region/x/y/z"; "" to stay.
 evacuate_to = ""
+
+# To let scripts and programs control it, fill in and uncomment these; the
+# port must be this bot's own. docs/api.md explains them.
+#[http]
+#port = 8101
+#
+#[[token]]
+#name = "mine"
+#token = "$(od -An -N24 -tx1 /dev/urandom | tr -d ' \n')"
+#commands = ["*"]
+#owners = ["UUID of the avatar who may use it"]
 END
 chown marionette:marionette "$dir/config.toml"
 chmod 600 "$dir/config.toml"

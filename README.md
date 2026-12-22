@@ -6,7 +6,7 @@ by Claude Opus 5.6, with some guidance by Rhetorica
 
 ## Status
 
-Early prototype. It logs in, stays connected, gets back to its region after a lost connection or a region restart, relays chat and instant messages through the terminal, logs them, and runs as a systemd service. The rest of the goals below are still to be built.
+Early prototype. It logs in, stays connected, gets back to its region after a lost connection or a region restart, relays chat and instant messages through the terminal, logs them, runs as a systemd service, and does what scripts and programs ask of it by instant message or HTTP. The rest of the goals below are still to be built.
 
 ```sh
 cargo build --release
@@ -31,9 +31,14 @@ return_retry = 60        # seconds between attempts to get back
 evacuate_to = ""         # "Region/x/y/z" to wait in while its region restarts
 chat_logs = true         # keep chat in bot/logs, one file per source
 stats_interval = 0       # seconds between CPU and memory reports, 0 for none
+callback_hosts = []      # where, besides Linden Lab, answers and events may go
 ```
 
 A kick is also what a login from elsewhere looks like, so by default the bot stays out after one rather than fight over the account. A kick that follows a region restart notice does not count.
+
+### Controlling it
+
+Scripts, programs and language models can have the bot talk, move, sit, touch, wear things, look around, invite people to groups and pay, with JSON requests by instant message or HTTP. Nobody can until `config.toml` names a token and who may use it, and the web server stays off until the bot has a port. See [docs/api.md](docs/api.md).
 
 ### As a service
 

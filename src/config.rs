@@ -1,6 +1,8 @@
 //! The instance directory: `config.toml`, written by the operator, and
 //! `credentials.toml`, written by Marionette after a successful login.
 
+use crate::api::access::Token;
+use crate::api::http::Http;
 use crate::travel::Place;
 use serde::{Deserialize, Serialize};
 use std::io::{ErrorKind, Write};
@@ -36,6 +38,12 @@ pub struct Config {
     pub chat_logs: bool,
     /// Print CPU and memory use this often, in seconds; 0 for never.
     pub stats_interval: u64,
+    /// Hosts, besides Linden Lab's, that answers and events may be sent to.
+    pub callback_hosts: Vec<String>,
+    /// Who may use the API, by instant message or HTTP.
+    pub token: Vec<Token>,
+    /// The API's web server; none without this section.
+    pub http: Option<Http>,
     /// Permit a plain-http `login_uri` (local test grids only).
     pub allow_unencrypted_login: bool,
 }
@@ -56,6 +64,9 @@ impl Default for Config {
             evacuate_to: String::new(),
             chat_logs: true,
             stats_interval: 0,
+            callback_hosts: Vec::new(),
+            token: Vec::new(),
+            http: None,
             allow_unencrypted_login: false,
         }
     }
@@ -71,7 +82,7 @@ pub struct Credentials {
     pub mfa_hash: String,
 }
 
-fn load<T: Default + for<'a> Deserialize<'a>>(path: &Path) -> Result<T, String> {
+pub fn load<T: Default + for<'a> Deserialize<'a>>(path: &Path) -> Result<T, String> {
     match std::fs::read_to_string(path) {
         // The parser's full message quotes the line, which may be a secret.
         Ok(text) => toml::from_str(&text).map_err(|e: toml::de::Error| format!("{}: {}", path.display(), e.message())),
@@ -108,7 +119,7 @@ pub fn save_credentials(dir: &Path, credentials: &Credentials) -> std::io::Resul
 }
 
 /// Replaces a file in one step, readable by its owner only.
-fn write_private(dir: &Path, name: &str, value: &impl Serialize) -> std::io::Result<()> {
+pub fn write_private(dir: &Path, name: &str, value: &impl Serialize) -> std::io::Result<()> {
     let text = toml::to_string(value).map_err(std::io::Error::other)?;
     let temporary = dir.join(format!("{name}.new"));
     match std::fs::remove_file(&temporary) {
